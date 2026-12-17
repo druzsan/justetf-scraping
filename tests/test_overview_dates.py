@@ -8,10 +8,15 @@ Formats seen in the justETF search response:
     - `dd.mm.yy`: English, until 2026-11-23;
     - `dd/mm/yyyy`: English (default), French, Italian, Spanish, since 2026-11-24;
     - `dd.mm.yyyy`: German, since 2026-11-24.
+
+Fixtures in `tests/data/overview/`: `search_rows_2026-11-24.json` (English, from
+PR #66) and `search_rows_<language>_2026-12-17.json` (the same ETFs in every
+language, see `tests/data/capture_overview.py`).
 """
 
 import copy
 import json
+import typing
 import warnings
 from collections.abc import Sequence
 from pathlib import Path
@@ -21,8 +26,11 @@ import pandas as pd
 import pytest
 
 import justetf_scraping.overview
+from justetf_scraping.types import Language
 
-DATA_FILE = Path(__file__).parent / "data" / "overview" / "search_rows_2026-11-24.json"
+DATA_DIR = Path(__file__).parent / "data" / "overview"
+DATA_FILE = DATA_DIR / "search_rows_2026-11-24.json"
+LANGUAGES = typing.get_args(Language)
 ISINS = ["IE00B4L5Y983", "IE000DHZXD61", "GB00BNRRFY34", "IE00077FRP95"]
 
 
@@ -32,6 +40,14 @@ def raw_rows() -> list[dict[str, Any]]:
     Raw search rows captured on 2026-11-24 (`dd/mm/yyyy` dates).
     """
     return json.loads(DATA_FILE.read_text(encoding="utf-8"))
+
+
+def _language_rows(language: str) -> list[dict[str, Any]]:
+    """
+    Raw search rows of the same ETFs captured on 2026-12-17 in `language`.
+    """
+    path = DATA_DIR / f"search_rows_{language}_2026-12-17.json"
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _load(
@@ -92,6 +108,13 @@ EXPECTED = [
         pytest.param(
             ["25/09/2009", "28.04.26", "23.03.2022", "2022-02-15"], id="mixed"
         ),
+        pytest.param(
+            ["25/9/2009", "28.4.26", "23.3.2022", "15/2/2022"], id="single-digit"
+        ),
+        pytest.param(
+            [" 25/09/2009", "28.04.26 ", "\t23.03.2022", " 2022-02-15 "],
+            id="whitespace",
+        ),
     ],
 )
 def test_known_formats(
@@ -102,16 +125,81 @@ def test_known_formats(
     """
     Every known format, also mixed in one response, parses without warnings.
     """
+    before = pd.Timestamp("now")
     df = _no_warnings_load(monkeypatch, raw_rows, dates)
+    after = pd.Timestamp("now")
 
     assert df.index.tolist() == ISINS
     assert _dates(df) == EXPECTED
-    assert df["age_in_days"].tolist() == [
-        (pd.Timestamp("now") - date).days for date in EXPECTED
-    ]
+    # Bracket "now" so that the test doesn't fail when run across midnight.
+    for days, date in zip(df["age_in_days"], EXPECTED, strict=True):
+        assert (before - date).days <= days <= (after - date).days
     assert df["age_in_years"].tolist() == pytest.approx(
         [days / 365 for days in df["age_in_days"]]
     )
+
+
+def test_mixed_separators_give_the_right_date(
+    monkeypatch: pytest.MonkeyPatch, raw_rows: list[dict[str, Any]]
+) -> None:
+    """
+    Mixed separators are not a format justETF uses. Tolerating them is fine as
+    long as the date is the one written (day, month, year in that order).
+    """
+    df = _no_warnings_load(
+        monkeypatch, raw_rows, ["25/09.2009", "28.04/2026", "23/03/2022", "-"]
+    )
+
+    assert _dates(df) == [*EXPECTED[:3], None]
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_captured_date_strings_of_every_language(
+    monkeypatch: pytest.MonkeyPatch, raw_rows: list[dict[str, Any]], language: str
+) -> None:
+    """
+    The date strings justETF sends in each response language parse (here in
+    otherwise English rows, as the other fields of non-English responses are not
+    supported yet, see `test_load_overview_in_language`).
+    """
+    dates = [row["inceptionDate"] for row in _language_rows(language)]
+
+    df = _no_warnings_load(monkeypatch, raw_rows, dates)
+
+    assert _dates(df) == EXPECTED
+
+
+@pytest.mark.parametrize(
+    "language",
+    [
+        "en",
+        *(
+            pytest.param(
+                language,
+                marks=pytest.mark.xfail(
+                    raises=ValueError,
+                    strict=True,
+                    reason="Localized numbers ('3.274', '0,20%') and booleans "
+                    "('Ja', 'Oui') are not parsed; not a date issue, also on main.",
+                ),
+            )
+            for language in LANGUAGES
+            if language != "en"
+        ),
+    ],
+)
+def test_load_overview_in_language(
+    monkeypatch: pytest.MonkeyPatch, language: str
+) -> None:
+    """
+    A whole response captured in each language loads with the right dates.
+    """
+    df = _no_warnings_load(monkeypatch, _language_rows(language))
+
+    assert df.index.tolist() == ISINS
+    assert _dates(df) == EXPECTED
+    assert df["ter"].tolist()[0] == pytest.approx(0.20)
+    assert df["securities_lending"].tolist() == [True, False, False, True]
 
 
 def test_day_comes_first(
@@ -194,6 +282,37 @@ def test_all_dates_missing(
     assert df["age_in_years"].isna().all()
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="An all-missing column is datetime64[s], parsed dates datetime64[us] "
+    "(pandas 3); also on main.",
+)
+def test_all_dates_missing_dtype(
+    monkeypatch: pytest.MonkeyPatch, raw_rows: list[dict[str, Any]]
+) -> None:
+    """
+    A column without any date has the same dtype as one with dates.
+    """
+    missing = _load(monkeypatch, raw_rows, ["-"] * len(ISINS))
+    present = _load(monkeypatch, raw_rows)
+
+    assert missing["inception_date"].dtype == present["inception_date"].dtype
+
+
+def test_no_date_column(
+    monkeypatch: pytest.MonkeyPatch, raw_rows: list[dict[str, Any]]
+) -> None:
+    """
+    If justETF stops sending the field, the overview loads without date and age
+    columns and warns about the missing column.
+    """
+    with pytest.warns(UserWarning, match="Missing columns: 'inceptionDate'"):
+        df = _load(monkeypatch, raw_rows, [None] * len(ISINS))
+
+    assert df.index.tolist() == ISINS
+    assert not {"inception_date", "age_in_days", "age_in_years"} & set(df.columns)
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -238,3 +357,8 @@ def test_many_unknown_values_warn_once(
     date_warnings = [w for w in record if "inception_date" in str(w.message)]
     assert len(date_warnings) == 1
     assert df["inception_date"].isna().all()
+    # The message names a few of the values and marks that there are more.
+    message = str(date_warnings[0].message)
+    named = [date for date in dates if f"'{date}'" in message]
+    assert 1 <= len(named) <= 5
+    assert "..." in message
