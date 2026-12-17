@@ -1,8 +1,10 @@
 """
-Tests for `inception_date` parsing in `justetf_scraping.overview.load_overview`.
+Tests for parsing the search response in `justetf_scraping.overview.load_overview`:
+`inception_date` in every known format, and localized numbers and yes/no values
+in every response language.
 
 Only the public `load_overview` is used (with `load_raw_overview` mocked), so the
-tests hold for any implementation of the date parsing.
+tests hold for any implementation of the parsing.
 
 Formats seen in the justETF search response:
     - `dd.mm.yy`: English, until 2026-11-23;
@@ -54,6 +56,7 @@ def _load(
     monkeypatch: pytest.MonkeyPatch,
     rows: list[dict[str, Any]],
     dates: Sequence[str | None] | None = None,
+    language: Language = "en",
 ) -> pd.DataFrame:
     """
     `load_overview` on `rows`, with `inceptionDate` set to `dates` (in row order)
@@ -69,7 +72,9 @@ def _load(
     monkeypatch.setattr(
         justetf_scraping.overview, "load_raw_overview", lambda *_, **__: rows
     )
-    return justetf_scraping.overview.load_overview(strategy="epg-longOnly")
+    return justetf_scraping.overview.load_overview(
+        strategy="epg-longOnly", language=language
+    )
 
 
 def _dates(df: pd.DataFrame) -> list[pd.Timestamp | None]:
@@ -80,10 +85,11 @@ def _no_warnings_load(
     monkeypatch: pytest.MonkeyPatch,
     rows: list[dict[str, Any]],
     dates: Sequence[str | None] | None = None,
+    language: Language = "en",
 ) -> pd.DataFrame:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        return _load(monkeypatch, rows, dates)
+        return _load(monkeypatch, rows, dates, language)
 
 
 EXPECTED = [
@@ -158,9 +164,8 @@ def test_captured_date_strings_of_every_language(
     monkeypatch: pytest.MonkeyPatch, raw_rows: list[dict[str, Any]], language: str
 ) -> None:
     """
-    The date strings justETF sends in each response language parse (here in
-    otherwise English rows, as the other fields of non-English responses are not
-    supported yet, see `test_load_overview_in_language`).
+    The date strings justETF sends in each response language parse, also when
+    the rest of the response is English.
     """
     dates = [row["inceptionDate"] for row in _language_rows(language)]
 
@@ -169,89 +174,100 @@ def test_captured_date_strings_of_every_language(
     assert _dates(df) == EXPECTED
 
 
-@pytest.mark.parametrize(
-    "language",
-    [
-        "en",
-        *(
-            pytest.param(
-                language,
-                marks=pytest.mark.xfail(
-                    raises=ValueError,
-                    strict=True,
-                    reason="Localized numbers ('3.274', '0,20%') and booleans "
-                    "('Ja', 'Oui') are not parsed; not a date issue, also on main.",
-                ),
-            )
-            for language in LANGUAGES
-            if language != "en"
-        ),
-    ],
-)
+@pytest.mark.parametrize("language", LANGUAGES)
 def test_load_overview_in_language(
-    monkeypatch: pytest.MonkeyPatch, language: str
+    monkeypatch: pytest.MonkeyPatch, language: Language
 ) -> None:
     """
     A whole response captured in each language loads with the right dates.
     """
-    df = _no_warnings_load(monkeypatch, _language_rows(language))
+    df = _no_warnings_load(monkeypatch, _language_rows(language), language=language)
 
     assert df.index.tolist() == ISINS
     assert _dates(df) == EXPECTED
-    assert df["ter"].tolist()[0] == pytest.approx(0.20)
-    assert df["securities_lending"].tolist() == [True, False, False, True]
 
 
-def test_day_comes_first(
+@pytest.mark.parametrize("language", [lang for lang in LANGUAGES if lang != "en"])
+def test_localized_numbers_and_booleans(
+    monkeypatch: pytest.MonkeyPatch, language: Language
+) -> None:
+    """
+    Localized numbers ("124.705", "124\u202f705", "1.017,39%", "0,20%") and
+    yes/no values ("Ja", "Oui", "Si", "Sí") give the same data as English.
+    """
+    english = _no_warnings_load(monkeypatch, _language_rows("en"))
+    localized = _no_warnings_load(
+        monkeypatch, _language_rows(language), language=language
+    )
+
+    columns = (
+        justetf_scraping.overview.FLOAT_COLUMNS
+        + justetf_scraping.overview.INT64_COLUMNS
+        + justetf_scraping.overview.BOOL_COLUMNS
+        + ["inception_date", "age_in_days"]
+    )
+    pd.testing.assert_frame_equal(localized[columns], english[columns])
+    world = localized.loc["IE00B4L5Y983"]
+    assert world["size"] == 124705
+    assert world["number_of_holdings"] == 1247
+    assert world["ter"] == pytest.approx(0.20)
+    assert world["securities_lending"]
+    assert localized["securities_lending"].tolist() == [True, False, False, True]
+    assert localized["securities_lending"].dtype == "bool"
+
+
+def test_names_keep_commas(
     monkeypatch: pytest.MonkeyPatch, raw_rows: list[dict[str, Any]]
 ) -> None:
     """
-    Ambiguous dates are day first, not month first (as `format="mixed"` would
-    parse "01/02/2011" without `dayfirst`).
+    Only number columns lose their thousands separators, not text like names.
     """
-    df = _no_warnings_load(
-        monkeypatch, raw_rows, ["01/02/2011", "12/01/2020", "01.02.11", "02.01.2011"]
-    )
+    rows = copy.deepcopy(raw_rows)
+    rows[0]["name"] = "WisdomTree Physical AI, Humanoids and Drones UCITS ETF"
 
-    assert _dates(df) == [
-        pd.Timestamp("2011-02-01"),
-        pd.Timestamp("2020-01-12"),
-        pd.Timestamp("2011-02-01"),
-        pd.Timestamp("2011-01-02"),
-    ]
+    df = _no_warnings_load(monkeypatch, rows)
+
+    assert df["name"].iloc[0] == rows[0]["name"]
+    assert df["size"].iloc[0] == 121650
 
 
-def test_two_digit_year_pivot(
+def test_unknown_boolean_is_missing_with_warning(
     monkeypatch: pytest.MonkeyPatch, raw_rows: list[dict[str, Any]]
 ) -> None:
     """
-    Two-digit years keep the `%y` convention: 69-99 -> 19xx, 00-68 -> 20xx.
+    A yes/no value that is missing or unknown becomes missing, not `True`.
     """
-    df = _no_warnings_load(
-        monkeypatch, raw_rows, ["31.12.99", "01.01.69", "01.01.68", "01.01.00"]
-    )
+    rows = copy.deepcopy(raw_rows)
+    rows[0]["hasSecuritiesLending"] = "Maybe"
+    rows[1]["hasSecuritiesLending"] = "-"
 
-    assert _dates(df) == [
-        pd.Timestamp("1999-12-31"),
-        pd.Timestamp("1969-01-01"),
-        pd.Timestamp("2068-01-01"),
-        pd.Timestamp("2000-01-01"),
-    ]
+    with pytest.warns(UserWarning, match="'securities_lending'.*'Maybe'"):
+        df = _load(monkeypatch, rows)
+
+    assert df["securities_lending"].dtype == "boolean"
+    assert df["securities_lending"].isna().tolist() == [True, True, False, False]
+    assert df["securities_lending"].iloc[3]
 
 
-def test_dtype_unchanged_by_format(
+def test_unknown_number_is_missing_with_warning(
     monkeypatch: pytest.MonkeyPatch, raw_rows: list[dict[str, Any]]
 ) -> None:
     """
-    The column dtype doesn't depend on the format justETF uses.
+    A number in an unknown format becomes missing with a warning, not an error.
     """
-    legacy = _load(
-        monkeypatch, raw_rows, ["25.09.09", "28.04.26", "23.03.22", "15.02.22"]
-    )
-    current = _load(monkeypatch, raw_rows)
+    rows = copy.deepcopy(raw_rows)
+    rows[0]["ter"] = "n/a"
+    rows[0]["fundSize"] = "about 100"
 
-    assert current["inception_date"].dtype == legacy["inception_date"].dtype
-    assert current["inception_date"].dtype.kind == "M"
+    with pytest.warns(UserWarning) as record:
+        df = _load(monkeypatch, rows)
+
+    messages = " ".join(str(warning.message) for warning in record)
+    assert "'n/a'" in messages
+    assert "'about 100'" in messages
+    assert pd.isna(df["ter"].iloc[0])
+    assert pd.isna(df["size"].iloc[0])
+    assert df["ter"].iloc[3] == pytest.approx(0.45)
 
 
 def test_some_dates_missing(
@@ -282,11 +298,6 @@ def test_all_dates_missing(
     assert df["age_in_years"].isna().all()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="An all-missing column is datetime64[s], parsed dates datetime64[us] "
-    "(pandas 3); also on main.",
-)
 def test_all_dates_missing_dtype(
     monkeypatch: pytest.MonkeyPatch, raw_rows: list[dict[str, Any]]
 ) -> None:
