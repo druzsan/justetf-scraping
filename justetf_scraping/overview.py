@@ -132,14 +132,54 @@ FLOAT_COLUMNS = [
 ] + LAST_FOUR_YEARS
 
 
+# Yes/no values of the boolean columns in all response languages.
+BOOL_VALUES = {
+    "Yes": True,  # en
+    "Ja": True,  # de
+    "Oui": True,  # fr
+    "Si": True,  # it
+    "Sí": True,  # es
+    "No": False,  # en, it, es
+    "Nein": False,  # de
+    "Non": False,  # fr
+}
+# Thousands separators and decimal mark of the number columns per response
+# language. French writes thousands with a narrow no-break space.
+NUMBER_SEPARATORS: dict[str, tuple[str, str]] = {
+    "en": (",", "."),
+    "de": (".", ","),
+    "fr": ("\u202f\u00a0 ", ","),
+    "it": (".", ","),
+    "es": (".", ","),
+}
+
 # Date formats justETF used for the date columns of the search response, as
 # regular expressions with named groups. justETF switched from `dd.mm.yy` to
-# `dd/mm/yyyy` on 2026-11-24 without notice, so every known format is accepted.
+# `dd/mm/yyyy` (`dd.mm.yyyy` in German) on 2026-11-24 without notice, so every
+# known format is accepted.
 DATE_PATTERNS = (
-    re.compile(r"(?P<day>\d{1,2})\.(?P<month>\d{1,2})\.(?P<year>\d{2})"),  # dd.mm.yy
-    re.compile(r"(?P<day>\d{1,2})[./](?P<month>\d{1,2})[./](?P<year>\d{4})"),
-    re.compile(r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"),  # ISO 8601
+    re.compile(r"(?P<day>\d{1,2})\.(?P<month>\d{1,2})\.(?P<year>\d{2})", re.ASCII),
+    re.compile(r"(?P<day>\d{1,2})[./](?P<month>\d{1,2})[./](?P<year>\d{4})", re.ASCII),
+    re.compile(r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})", re.ASCII),
 )
+# The dtype `pd.to_datetime` gives to parsed date strings with the installed
+# pandas version (`datetime64[us]` with pandas 3, `datetime64[ns]` before).
+DATETIME_DTYPE = pd.to_datetime(pd.Series(["2000-01-01"]), format="%Y-%m-%d").dtype
+
+
+def _warn_unparsed(values: pd.Series, parsed: pd.Series) -> None:
+    """
+    Warn about the values of a column that are present but couldn't be parsed.
+    """
+    unparsed = sorted(set(values[values.notna() & parsed.isna()]))
+    if unparsed:
+        warnings.warn(
+            f"Cannot parse '{values.name}' values, they are set to missing: "
+            + ", ".join(f"'{value}'" for value in unparsed[:5])
+            + (", ..." if len(unparsed) > 5 else "")
+            + ".",
+            stacklevel=4,
+        )
 
 
 def _parse_date(value: str) -> datetime.datetime | None:
@@ -163,38 +203,49 @@ def _parse_date(value: str) -> datetime.datetime | None:
 
 def _parse_dates(values: pd.Series) -> pd.Series:
     """
-    Convert a column of date strings to `datetime64`.
+    Convert a column of date strings to `DATETIME_DTYPE`.
 
     Missing values (`NA`, as "-" placeholders are cleaned up to) become `NaT`.
     Values that are not recognized as a date also become `NaT`, with a warning
     listing them, so that a new justETF format doesn't make the whole overview
     unusable nor silently yields wrong dates.
     """
-    parsed = [None if pd.isna(value) else _parse_date(value) for value in values]
-    unrecognized = sorted(
-        {
-            value
-            for value, date in zip(values, parsed, strict=True)
-            if date is None and not pd.isna(value)
-        }
-    )
-    if unrecognized:
-        warnings.warn(
-            f"Cannot parse '{values.name}' values, they are set to missing: "
-            + ", ".join(f"'{value}'" for value in unrecognized[:5])
-            + (", ..." if len(unrecognized) > 5 else "")
-            + ".",
-            stacklevel=3,
-        )
-    # Go through ISO strings so that the dtype is whatever `pd.to_datetime` gives
-    # for the installed pandas version (`None` becomes `NaT`).
-    iso_dates = pd.Series(
-        [None if date is None else date.date().isoformat() for date in parsed],
+    parsed = pd.Series(
+        [None if pd.isna(value) else _parse_date(value) for value in values],
         index=values.index,
         name=values.name,
-        dtype=object,
+        dtype=DATETIME_DTYPE,
     )
-    return pd.to_datetime(iso_dates, format="%Y-%m-%d")
+    _warn_unparsed(values, parsed)
+    return parsed
+
+
+def _parse_numbers(values: pd.Series, language: str) -> pd.Series:
+    """
+    Convert a column of numbers written in `language`, optionally as
+    percentages, to `float64`. Values that are not numbers become `NaN`, with a
+    warning listing them.
+    """
+    thousands, decimal = NUMBER_SEPARATORS[language]
+    numbers = values.str.strip().str.removesuffix("%")
+    for separator in thousands:
+        numbers = numbers.str.replace(separator, "", regex=False)
+    numbers = numbers.str.replace(decimal, ".", regex=False)
+    parsed = pd.to_numeric(numbers, errors="coerce").astype("float64")
+    _warn_unparsed(values, parsed)
+    return parsed
+
+
+def _parse_bools(values: pd.Series) -> pd.Series:
+    """
+    Convert a column of yes/no values in any response language to `bool`, or to
+    the nullable `boolean` if some values are missing or not yes/no. Values that
+    are not yes/no are set to missing with a warning listing them, instead of
+    becoming `True`.
+    """
+    parsed = values.map(BOOL_VALUES)
+    _warn_unparsed(values, parsed)
+    return parsed.astype("bool" if parsed.notna().all() else "boolean")
 
 
 def make_etf_params(
@@ -470,26 +521,16 @@ def load_overview(
     df = df.rename(columns=COLUMN_NAMES)
     # Clean up data.
     for column in df.columns.difference(["strategy"]):
-        df[column] = (
-            df[column]
-            .str.replace("<br />", " ")
-            .str.replace(",", "")
-            .replace("-", pd.NA)
-        )
+        df[column] = df[column].str.replace("<br />", " ").replace("-", pd.NA)
     # Convert columns.
     for column in df.columns.intersection(BOOL_COLUMNS):
-        df[column] = df[column].map({"Yes": True, "No": False}).astype("bool")
+        df[column] = _parse_bools(df[column])
     for column in df.columns.intersection(INT64_COLUMNS):
-        if column in df:
-            df[column] = df[column].astype("Int64")
+        df[column] = _parse_numbers(df[column], language).astype("Int64")
     for column in df.columns.intersection(CATEGORY_COLUMNS):
-        if column in df:
-            df[column] = df[column].astype("category")
+        df[column] = df[column].astype("category")
     for column in df.columns.intersection(FLOAT_COLUMNS):
-        if column in df:
-            df[column] = (
-                df[column].str.removesuffix("%").fillna("nan").astype("float64")
-            )
+        df[column] = _parse_numbers(df[column], language)
     if "inception_date" in df:
         df["inception_date"] = _parse_dates(df["inception_date"])
     # Enrich existing columns.
